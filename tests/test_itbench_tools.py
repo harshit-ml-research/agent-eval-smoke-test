@@ -44,7 +44,7 @@ def test_suite_counts_tool_failures_and_preserves_observations(tmp_path):
             return Generation(next(messages), 0.01)
 
     output = tmp_path / 'trajectory.jsonl'
-    metrics = run_scenarios(Backend(), 'test', snapshot.parent, output, 1, 100, 2, 60)
+    metrics = run_scenarios(Backend(), 'test', snapshot.parent, output, 1, 100, 3, 60)
     assert metrics['tool_calls'] == metrics['tool_errors'] == 1
     record = json.loads(output.read_text())
     assert record['trajectory'][0]['observations'][0]['result']['error_type'] == 'invalid_arguments'

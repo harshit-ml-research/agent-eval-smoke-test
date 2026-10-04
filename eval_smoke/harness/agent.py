@@ -20,6 +20,7 @@ def run_agent(
     execute_tool: Callable[[str, str], dict[str, Any]] | None = None,
     finalize_on_last_turn: bool = False,
     validate_answer: Callable[[str], Any] | None = None,
+    research_controller: bool = False,
 ) -> dict[str, Any]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -33,8 +34,14 @@ def run_agent(
     answer = ""
     available_tools = TOOLS if tools is None else tools
     tool_executor = execute if execute_tool is None else execute_tool
+    signatures: set[str] = set()
+    finalizing = False
+    final_attempts = 0
     for turn in range(max_turns):
-        final_turn = finalize_on_last_turn and turn == max_turns - 1
+        finalizing = finalizing or (finalize_on_last_turn and turn >= max_turns - (2 if research_controller else 1))
+        final_turn = finalizing
+        if final_turn:
+            final_attempts += 1
         if final_turn:
             messages.append({"role": "user", "content": "Tool budget is exhausted. Return the required compact JSON diagnosis now using observed evidence. State uncertainty when needed."})
         remaining = timeout - (time.monotonic() - started)
@@ -69,22 +76,49 @@ def run_agent(
         for key in totals:
             totals[key] += result.usage.get(key, 0) or 0
         messages.append(message)
+        failure = None
         if result.raw_response.get("finish_reason") == "length":
-            status = "truncated_output"
-            error = "Generation reached the output token limit"
-            break
-        if result.raw_response.get("parser_error"):
-            status = "malformed_output"
-            error = result.raw_response["parser_error"]
+            failure = ("truncated_output", "Generation reached the output token limit")
+        elif result.raw_response.get("parser_error"):
+            failure = ("malformed_output", result.raw_response["parser_error"])
+        if failure:
+            status, error = failure
+            trajectory[-1]["controller_events"] = [{"kind": "generation_failure", "status": status, "error": error}]
+            if research_controller and turn + 1 < max_turns and final_attempts < 2:
+                # Keep the exact failed response in the trace, not in native history.
+                messages.pop()
+                messages.append({"role": "user", "content": "Previous response failed: " + error + ". Return only the required JSON diagnosis using already observed evidence. Do not call tools or emit thinking tags."})
+                finalizing = True
+                continue
             break
         calls = message.get("tool_calls") or []
         if calls:
             if not allow_tools or final_turn:
                 status = "unexpected_tool_call"
+                error = "Investigation tool calls are forbidden during finalization"
+                trajectory[-1]["controller_events"] = [{"kind": "blocked_final_call", "calls": calls}]
+                if research_controller and final_turn and turn + 1 < max_turns and final_attempts < 2:
+                    for call in calls:
+                        messages.append({"role": "tool", "tool_call_id": call.get("id", "missing"),
+                                         "content": json.dumps({"ok": False, "error": error})})
+                    messages.append({"role": "user", "content": error + ". Return only the required JSON diagnosis now."})
+                    continue
                 break
             for call in calls:
                 function = call.get("function") or {}
-                observation = tool_executor(function.get("name", ""), function.get("arguments", ""))
+                arguments = function.get("arguments", "")
+                try:
+                    normalized = json.loads(arguments) if isinstance(arguments, str) else arguments
+                except (ValueError, TypeError):
+                    normalized = arguments
+                signature = json.dumps([function.get("name", ""), normalized], sort_keys=True)
+                if research_controller and signature in signatures:
+                    observation = {"ok": False, "error": "Repeated unchanged call rejected. Change the query or diagnose from observed evidence."}
+                    trajectory[-1].setdefault("controller_events", []).append({"kind": "blocked_repeat", "signature": signature, "call": call})
+                    messages.append({"role": "tool", "tool_call_id": call.get("id", "missing"), "content": json.dumps(observation)})
+                    continue
+                signatures.add(signature)
+                observation = tool_executor(function.get("name", ""), arguments)
                 trajectory[-1]["observations"].append({"call": call, "result": observation})
                 messages.append({
                     "role": "tool",
@@ -100,6 +134,13 @@ def run_agent(
             except ValueError as exc:
                 status = "invalid_answer"
                 error = f"{type(exc).__name__}: {exc}"
+        if research_controller and status != "completed" and turn + 1 < max_turns and final_attempts < 2:
+            messages.append({"role": "user", "content": "Diagnosis rejected: " + (error or "Empty final answer") + ". Correct only the required JSON structure using observed evidence. Do not call tools."})
+            trajectory[-1].setdefault("controller_events", []).append({"kind": "diagnosis_repair", "error": error})
+            finalizing = True
+            continue
+        if status == "completed":
+            error = None
         break
     return {
         "status": status,

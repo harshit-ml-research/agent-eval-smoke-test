@@ -185,6 +185,7 @@ def run_scenarios(backend: Any, model: str, snapshot_root: Path, output: Path, l
             tools=TOOLS, execute_tool=lambda name, arguments: execute_snapshot_tool(snapshot, name, arguments),
             finalize_on_last_turn=True,
             validate_answer=parse_diagnosis,
+            research_controller=True,
         )
         try:
             if result['status'] != 'completed':
